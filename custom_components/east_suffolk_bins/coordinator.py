@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DEFAULT_DAYS, DOMAIN, UPDATE_INTERVAL
+from .const import DEFAULT_DAYS, DOMAIN, STALE_MAX_AGE, UPDATE_INTERVAL
 
 _BASE = "https://my.eastsuffolk.gov.uk"
 _APIBROKER = _BASE + "/apibroker/runLookup"
@@ -149,6 +149,31 @@ class BinCollectionCoordinator(DataUpdateCoordinator):
         self.today: str = ""
         self.tomorrow: str = ""
         self.error: str | None = None
+        # When the council API last answered successfully. Survives failed
+        # fetches (but not an HA restart) so we can keep serving known dates.
+        self.last_success: datetime | None = None
+
+    def _should_serve_stale(self) -> bool:
+        """Decide whether to keep showing cached collections after a failed fetch.
+
+        Called only when a fetch has just failed. Returning True keeps the
+        sensors available with the last good data (and `error` set); returning
+        False makes them go `unavailable`, which silences the reminder.
+
+        Available state:
+          self.last_success  - datetime of the last good fetch, or None
+          self.collections   - cached rows from that fetch (date strings, ISO)
+          date.today()       - for comparing against the cached rows
+        """
+        if self.last_success is None:
+            # Nothing has been fetched since startup: no cache to fall back on.
+            return False
+        if datetime.now() - self.last_success > STALE_MAX_AGE:
+            # Too old: schedules (e.g. Christmas changes) may have moved.
+            return False
+        # Only worth serving if the cache still says something about the future.
+        today = date.today().isoformat()
+        return any(c["date"] >= today for c in self.collections)
 
     async def _async_update_data(self) -> dict:
         today = date.today()
@@ -160,14 +185,24 @@ class BinCollectionCoordinator(DataUpdateCoordinator):
             )
             self.collections = _parse_rows(raw, DEFAULT_DAYS)
             self.error = None
+            self.last_success = datetime.now()
         except Exception as exc:
             self.error = str(exc)
-            self.collections = []
-            raise UpdateFailed(str(exc)) from exc
+            if not self._should_serve_stale():
+                self.collections = []
+                raise UpdateFailed(str(exc)) from exc
+            self.logger.warning(
+                "Council fetch failed (%s); serving collections cached at %s",
+                exc,
+                self.last_success,
+            )
+            # Drop rows that have passed since the cache was filled.
+            self.collections = [c for c in self.collections if c["date"] >= self.today]
 
         return {
             "collections": self.collections,
             "today": self.today,
             "tomorrow": self.tomorrow,
             "error": self.error,
+            "last_success": self.last_success.isoformat() if self.last_success else None,
         }
