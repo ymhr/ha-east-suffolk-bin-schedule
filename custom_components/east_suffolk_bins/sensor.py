@@ -53,7 +53,7 @@ class BinCollectionDataSensor(_BinSensorBase):
             "today": self._data.get("today"),
             "tomorrow": self._data.get("tomorrow"),
             "error": self._data.get("error"),
-            "fetched_at": self._data.get("today"),
+            "fetched_at": self._data.get("last_success"),
         }
 
 
