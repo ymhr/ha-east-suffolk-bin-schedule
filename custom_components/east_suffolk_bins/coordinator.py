@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import re
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta
 
@@ -14,6 +16,7 @@ from .const import DEFAULT_DAYS, DOMAIN, STALE_MAX_AGE, UPDATE_INTERVAL
 _BASE = "https://my.eastsuffolk.gov.uk"
 _APIBROKER = _BASE + "/apibroker/runLookup"
 _IFRAME_URL = _BASE + "/fillform/?iframe_id=fillform-frame-1&db_id="
+_CONTEXT_TOKEN_URL = _BASE + "/apibroker/issueContextToken"
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; ha-east-suffolk-bins)",
     "Content-Type": "application/json",
@@ -22,16 +25,48 @@ _HEADERS = {
 }
 
 
+def _fetch_context_token(get, service_page: str, sid: str) -> str:
+    """Swap the load ticket embedded in the form page for a lookup token.
+
+    The council's apibroker rejects lookups without one (403
+    missing_context_token).
+    """
+    values = {}
+    for key in ("form_uri", "lookupLoadTicket"):
+        match = re.search(rf'"{key}":("(?:[^"\\]|\\.)*")', service_page)
+        if not match:
+            raise RuntimeError(f"Council form page has no {key}")
+        values[key] = json.loads(match.group(1))
+
+    query = urllib.parse.urlencode({
+        "ctxType": "form",
+        "uri": values["form_uri"],
+        "lookupLoadTicket": values["lookupLoadTicket"],
+        "sid": sid,
+    })
+    payload = json.loads(get(f"{_CONTEXT_TOKEN_URL}?{query}"))
+    token = payload.get("lookupContextToken") or (
+        payload.get("data") or {}
+    ).get("lookupContextToken")
+    if not token:
+        raise RuntimeError("Council did not issue a lookup context token")
+    return token
+
+
 def _fetch_raw(uprn: str, days: int) -> list[dict]:
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
-    for url in (_BASE + "/service/Bin_collection_dates_finder", _IFRAME_URL):
+    def _get(url: str) -> str:
         req = urllib.request.Request(url, headers={"User-Agent": _HEADERS["User-Agent"]})
         with opener.open(req) as resp:
-            resp.read()
+            return resp.read().decode("utf-8")
+
+    service_page = _get(_BASE + "/service/Bin_collection_dates_finder")
+    _get(_IFRAME_URL)
 
     sid = next((c.value for c in jar if c.name == "PHPSESSID"), "")
+    context_token = _fetch_context_token(_get, service_page, sid)
 
     def _post(lookup_id: str, body: bytes, extra_params: str = "") -> dict:
         ts = int(datetime.now().timestamp() * 1000)
@@ -39,6 +74,7 @@ def _fetch_raw(uprn: str, days: int) -> list[dict]:
             f"{_APIBROKER}?id={lookup_id}&repeat_against=&noRetry=false"
             f"&getOnlyTokens=undefined&log_id=&app_name=AF-Renderer::Self"
             f"&_={ts}&sid={sid}{extra_params}"
+            f"&lookupContextToken={urllib.parse.quote(context_token, safe='')}"
         )
         req = urllib.request.Request(url, data=body, headers=_HEADERS)
         with opener.open(req) as resp:
